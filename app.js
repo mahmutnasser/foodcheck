@@ -124,7 +124,7 @@ function productSearchScore(p,q){
   if(p.nutriments&&Object.keys(p.nutriments).length)s+=1;
   return s;
 }
-let current=null, scannerStream=null, scannerRAF=0, savedMode='all', pendingBarcode='';
+let current=null, scannerStream=null, scannerRAF=0, scannerControls=null, scannerActive=false, scannerBusy=false, zxingLoader=null, savedMode='all', pendingBarcode='';
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}}; const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
 function initProfiles(){
   let ps=load(K.profiles,[]);
@@ -594,8 +594,112 @@ function finishOnboarding(){const lang=$('#onboardLanguage').value||'ar';save(pk
 let deferredInstallPrompt=null;
 function setupInstall(){window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredInstallPrompt=e;if(!localStorage.getItem(K.installDismissed))$('#installBanner').classList.remove('hidden')});const standalone=window.matchMedia('(display-mode: standalone)').matches||navigator.standalone;if(!standalone&&/iphone|ipad|ipod/i.test(navigator.userAgent)&&!localStorage.getItem(K.installDismissed)){setTimeout(()=>$('#installBanner')?.classList.remove('hidden'),800);if($('#installText'))$('#installText').textContent='على iPhone: مشاركة ← إضافة إلى الشاشة الرئيسية'}}
 async function installApp(){if(deferredInstallPrompt){deferredInstallPrompt.prompt();await deferredInstallPrompt.userChoice;deferredInstallPrompt=null;$('#installBanner').classList.add('hidden')}else toast('استخدم قائمة المتصفح ثم «إضافة إلى الشاشة الرئيسية»')}
-async function startScanner(){showScreen('scannerScreen');$('#scanStatus').textContent='جاري تشغيل الكاميرا...';try{scannerStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});$('#scannerVideo').srcObject=scannerStream;await $('#scannerVideo').play();if('BarcodeDetector'in window){const det=new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e','code_128']});const tick=async()=>{if(!scannerStream)return;try{const found=await det.detect($('#scannerVideo'));if(found[0]?.rawValue){stopScanner();lookupBarcode(found[0].rawValue);return}}catch{}scannerRAF=requestAnimationFrame(tick)};tick();$('#scanStatus').textContent='وجّه الباركود داخل الإطار'}else $('#scanStatus').textContent='المسح التلقائي غير مدعوم في هذا المتصفح.'}catch{$('#scanStatus').textContent='تعذر تشغيل الكاميرا'}}
-function stopScanner(){if(scannerRAF)cancelAnimationFrame(scannerRAF);scannerRAF=0;if(scannerStream){scannerStream.getTracks().forEach(t=>t.stop());scannerStream=null}const v=$('#scannerVideo');if(v)v.srcObject=null}
+async function loadZXing(){
+  if(window.ZXingBrowser?.BrowserMultiFormatReader)return window.ZXingBrowser;
+  if(zxingLoader)return zxingLoader;
+  zxingLoader=new Promise((resolve,reject)=>{
+    const urls=[
+      'https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/zxing-browser.min.js',
+      'https://unpkg.com/@zxing/browser@0.1.5/umd/zxing-browser.min.js'
+    ];
+    const load=index=>{
+      if(index>=urls.length){reject(new Error('ZXing library unavailable'));return}
+      const script=document.createElement('script');
+      script.src=urls[index];script.async=true;
+      script.onload=()=>window.ZXingBrowser?.BrowserMultiFormatReader?resolve(window.ZXingBrowser):load(index+1);
+      script.onerror=()=>load(index+1);
+      document.head.appendChild(script);
+    };
+    load(0);
+  }).catch(error=>{zxingLoader=null;throw error});
+  return zxingLoader;
+}
+function scannedBarcodeValue(raw){
+  const value=String(raw||'').trim();
+  if(/^\\d{8,14}$/.test(value))return value;
+  try{
+    const url=new URL(value);
+    const candidates=[...url.pathname.split('/'),...url.searchParams.values()];
+    const match=candidates.map(x=>String(x).match(/(?:^|\\D)(\\d{8,14})(?:\\D|$)/)?.[1]).find(Boolean);
+    if(match)return match;
+  }catch{}
+  return null;
+}
+function onScanSuccess(raw){
+  if(!scannerActive||!raw)return;
+  const value=String(raw).trim();
+  const barcode=scannedBarcodeValue(value);
+  stopScanner();
+  if(barcode){lookupBarcode(barcode);return}
+  showScreen('scannerScreen');
+  $('#scanStatus').textContent='تمت قراءة QR code، لكن لا يحتوي على رقم باركود منتج. المحتوى: '+value.slice(0,180);
+}
+async function startZXingFallback(video){
+  const ZXing=await loadZXing();
+  if(!scannerActive)return;
+  const reader=new ZXing.BrowserMultiFormatReader();
+  scannerControls=await reader.decodeFromVideoElement(video,(result)=>{
+    if(result)onScanSuccess(result.getText());
+  });
+  if(scannerActive)$('#scanStatus').textContent='وجّه الكاميرا إلى QR code أو الباركود';
+}
+async function startScanner(){
+  stopScanner();
+  showScreen('scannerScreen');
+  $('#scanStatus').textContent='جاري تشغيل الكاميرا...';
+  const video=$('#scannerVideo');
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera API unavailable');
+    try{
+      scannerStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+    }catch{
+      scannerStream=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+    }
+    scannerActive=true;
+    video.muted=true;video.playsInline=true;video.srcObject=scannerStream;
+    await video.play();
+    const formats=['qr_code','ean_13','ean_8','upc_a','upc_e','code_128'];
+    if('BarcodeDetector'in window){
+      try{
+        const supported=typeof BarcodeDetector.getSupportedFormats==='function'?await BarcodeDetector.getSupportedFormats():formats;
+        const usable=formats.filter(format=>supported.includes(format));
+        if(usable.length){
+          const detector=new BarcodeDetector({formats:usable});
+          const tick=async()=>{
+            if(!scannerActive||!scannerStream)return;
+            if(!scannerBusy){
+              scannerBusy=true;
+              try{
+                const found=await detector.detect(video);
+                if(found[0]?.rawValue){scannerBusy=false;onScanSuccess(found[0].rawValue);return}
+              }catch{}
+              scannerBusy=false;
+            }
+            if(scannerActive)scannerRAF=requestAnimationFrame(tick);
+          };
+          $('#scanStatus').textContent='وجّه الكاميرا إلى QR code أو الباركود';
+          tick();
+          return;
+        }
+      }catch{}
+    }
+    $('#scanStatus').textContent='جاري تجهيز قارئ QR والباركود...';
+    await startZXingFallback(video);
+  }catch(error){
+    stopScanner();
+    const message=error?.name==='NotAllowedError'?'اسمح للمتصفح باستخدام الكاميرا من إعدادات الموقع.':error?.name==='NotFoundError'?'لم يتم العثور على كاميرا في هذا الجهاز.':'تعذر تشغيل الماسح. تأكد من اتصال الإنترنت وسماح الكاميرا.';
+    $('#scanStatus').textContent=message;
+  }
+}
+function stopScanner(){
+  scannerActive=false;scannerBusy=false;
+  if(scannerRAF)cancelAnimationFrame(scannerRAF);
+  scannerRAF=0;
+  if(scannerControls){try{scannerControls.stop()}catch{}scannerControls=null}
+  if(scannerStream){scannerStream.getTracks().forEach(track=>track.stop());scannerStream=null}
+  const video=$('#scannerVideo');
+  if(video){video.pause();video.srcObject=null}
+}
 
 // events
 $('#searchBtn').onclick=()=>searchName($('#searchInput').value);$('#searchInput').onkeydown=e=>{if(e.key==='Enter')searchName(e.target.value)};$('#scanBtn').onclick=startScanner;$('#photoAddBtn').onclick=()=>openAddFood('');$('#manualAddBtn').onclick=()=>openAddFood('');$('#settingsBtn').onclick=()=>{renderProfiles();openAppDialog('settingsDialog')};$('#egyptProductBtn').onclick=()=>openAddFood('');$('#homeFavBtn').onclick=()=>showScreen('savedScreen','fav');$('#ingredientsBtn').onclick=openIngredients;$('#resultFavBtn').onclick=()=>current&&toggleFavorite(current.code);$('#favoriteBtn').onclick=()=>current&&toggleFavorite(current.code);$('#compareBtn').onclick=()=>{if(current){addCompare(current.code);showScreen('compareScreen')}};$('#experienceBtn').onclick=()=>openAppDialog('experienceDialog');$('#saveExperienceBtn').onclick=saveExperience;$('#closeScannerBtn').onclick=()=>appBack('homeScreen');$('#galleryBtn').onclick=()=>toast('إضافة قراءة الباركود من الصور يمكن تطويرها لاحقًا');$('#scanPulseBtn').onclick=()=>toast('يتم المسح تلقائيًا');$('#foodPhotoInput').onchange=e=>{const f=e.target.files?.[0];if(!f)return;const r=new FileReader();r.onload=()=>$('#foodPhotoPreview').src=r.result;r.readAsDataURL(f)};$('#saveFoodBtn').onclick=()=>{const n=$('#foodName').value.trim();if(!n){toast('اكتب اسم الأكلة');return}const price=Number($('#foodPrice')?.value);const item={code:pendingBarcode||('m'+Date.now()),name:n,image:$('#foodPhotoPreview').src||'',ingredients_text:$('#foodIngredients').value.trim(),notes:$('#foodNotes').value.trim(),manual:true,category:'food',source:'إضافة محلية',price:Number.isFinite(price)?price:null,nutriments:{},symptoms:[]};const nmap={foodEnergy:'energy-kcal_100g',foodFat:'fat_100g',foodSatFat:'saturated-fat_100g',foodSugars:'sugars_100g',foodFiber:'fiber_100g',foodProtein:'proteins_100g',foodSalt:'salt_100g',foodSodium:'sodium_100g'};Object.entries(nmap).forEach(([id,key])=>{const v=Number($('#'+id)?.value);if(Number.isFinite(v))item.nutriments[key]=v});saveFood(item);pendingBarcode='';openResult(item);toast('تم حفظ الأكلة وسيتم تذكر الباركود إن وُجد')};$('#savedSearch').oninput=()=>renderSaved();$$('#savedFilters button').forEach(b=>b.onclick=()=>{savedMode=b.dataset.filter;renderSaved()});$('#bestForMeBtn').onclick=()=>toast('قارن الجوانب التي تهمك: الأعراض، الدهون المشبعة، الحصة والسعر. لا يوجد اختيار واحد مناسب للجميع.');$$('[data-back]').forEach(b=>b.onclick=()=>appBack(b.dataset.back));$$('.nav').forEach(b=>b.onclick=()=>showScreen(b.dataset.screen,b.dataset.mode));$('#savePrefsBtn').onclick=savePrefsFromUI;
